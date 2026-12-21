@@ -2,6 +2,8 @@
 
 Read a printed number with a webcam, check the digits, and display a plain Code 128 barcode. The number stays a string throughout. `00123` and `123` produce different barcodes. All image processing runs on the computer.
 
+[![WebcamBarcode showing the sample number 0012345678 and its matching Code 128 barcode](docs/screenshots/generated.png)](docs/screenshots/generated.png)
+
 ## Try it
 
 On this Windows build, start `target\release\webcam-barcode.exe`. To test without a webcam, select **Sample**, wait for `0012345678`, and select **Generate barcode**. Edit the value to see the previous barcode disappear.
@@ -10,6 +12,16 @@ On this Windows build, start `target\release\webcam-barcode.exe`. To test withou
 2. Place one horizontal line of dark, separated digits on light paper inside the green corners. Leave a margin on all sides. Hold the paper still and select **Capture**. The app freezes the frame and releases the camera.
 3. Compare every digit in **Number** with the paper. Correct mistakes, including any missing leading zeros. If two readings disagree, the app displays both and leaves the field empty. You can always type the number manually.
 4. Select **Generate barcode** or press Enter in the field. Scan the black bars and check that the receiving application also preserves leading zeros. Use **New capture** for another sheet or **Clear** to reset the session.
+
+## Screenshots
+
+Select a screenshot to view it at full size.
+
+| Start with the camera off | Review the recognized digits |
+| :---: | :---: |
+| [![Start screen with Open camera, Sample and an empty number field](docs/screenshots/start.png)](docs/screenshots/start.png) | [![The sample number 0012345678 is ready to edit before generating a barcode](docs/screenshots/review.png)](docs/screenshots/review.png) |
+| **Generate a barcode after editing** | **Continue without a camera** |
+| [![The original sample stays visible while the barcode reflects the edited value 0000456](docs/screenshots/corrected.png)](docs/screenshots/corrected.png) | [![No camera found, with options to retry, use the sample or enter a number manually](docs/screenshots/no-camera.png)](docs/screenshots/no-camera.png) |
 
 ## Build and run
 
