@@ -1,0 +1,4 @@
+/target/
+/.vs/
+*.pdb
+__pycache__/
