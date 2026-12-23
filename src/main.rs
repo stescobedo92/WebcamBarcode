@@ -1,13 +1,43 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod barcode;
+// The feature modules below expose tested library-style APIs; the fixed
+// single-window UI consumes a subset, so unused items are not dead weight.
+#[allow(dead_code)]
+mod batch;
 mod camera;
+#[allow(dead_code)]
+mod continuous;
+#[allow(dead_code)]
+mod dispatch;
+#[allow(dead_code)]
+mod export;
 mod frame;
 mod glyph;
+#[allow(dead_code)]
+mod history;
+#[allow(dead_code)]
+mod i18n;
+#[allow(dead_code)]
+mod input_file;
+#[allow(dead_code)]
+mod metrics;
 mod number;
 mod ocr;
+#[allow(dead_code)]
+mod output;
 mod process;
+#[allow(dead_code)]
+mod profile;
+#[allow(dead_code)]
+mod quality;
+#[allow(dead_code)]
+mod settings;
 mod sheet;
+#[allow(dead_code)]
+mod shortcuts;
+#[allow(dead_code)]
+mod symbology;
 mod ui;
 mod workflow;
 

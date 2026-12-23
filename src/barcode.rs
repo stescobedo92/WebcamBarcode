@@ -9,7 +9,7 @@ const STOP: usize = 106;
 // ISO/IEC 15417. Alternating widths starting with black, indexed by symbol
 // value. The stop symbol has an extra two-module termination bar.
 #[rustfmt::skip]
-const WIDTHS: [&str; 107] = [
+pub(crate) const WIDTHS: [&str; 107] = [
     "212222","222122","222221","121223","121322","131222","122213","122312","132212","221213",
     "221312","231212","112232","122132","122231","113222","123122","123221","223211","221132",
     "221231","213212","223112","312131","311222","321122","321221","312212","322112","322211",
@@ -70,6 +70,11 @@ impl Barcode {
         }
         modules.resize(modules.len() + QUIET, false);
         Self { number, modules }
+    }
+
+    /// Full module row including both quiet zones. `true` is a black module.
+    pub fn modules(&self) -> &[bool] {
+        &self.modules
     }
 
     /// Center whole modules. Never resample or clip bars to fit.

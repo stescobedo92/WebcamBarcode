@@ -121,6 +121,67 @@ fn exact_texture_is_black_and_white_for_all_lengths() {
 }
 
 #[test]
+fn ean_generation_history_and_duplicate_metrics_via_app() {
+    let ctx = Context::default();
+    let mut app = App {
+        settings: Settings {
+            symbology: SymbologyChoice::Ean13,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    app.state.edit("400638133393".into());
+    app.do_generate(&ctx);
+    let generated = app.generated.as_ref().unwrap();
+    assert_eq!(generated.label, "4006381333931");
+    assert_eq!(generated.value, "4006381333931");
+    // 95 symbol modules + 11 left and 7 right quiet-zone modules.
+    assert_eq!(generated.modules.len(), 113);
+    assert_eq!(app.history.len(), 1);
+    assert_eq!(app.state.metrics.total_generated(), 1);
+    app.do_generate(&ctx);
+    assert_eq!(app.history.len(), 1, "duplicate must not add a row");
+    assert_eq!(app.history.entries()[0].count, 2);
+    assert_eq!(app.state.metrics.get(MetricEvent::DuplicateGenerated), 1);
+    assert!(app.notice.as_deref().unwrap().contains("4006381333931"));
+}
+
+#[test]
+fn profile_rejects_generation_with_visible_notice() {
+    let ctx = Context::default();
+    let mut app = App {
+        profile: ValidationProfile::fixed(4).unwrap(),
+        ..Default::default()
+    };
+    app.state.edit("01234".into());
+    assert!(!app.input_valid());
+    app.do_generate(&ctx);
+    assert!(app.generated.is_none());
+    assert_eq!(app.state.metrics.total_generated(), 0);
+    assert!(
+        app.notice.is_some(),
+        "rejection must be visible, not silent"
+    );
+}
+
+#[test]
+fn modules_row_keeps_integer_scaling_and_quiet_margins() {
+    let modules = [false, false, true, true, false, false];
+    let row = modules_row(&modules, 100).unwrap();
+    let pixels: Vec<u8> = row
+        .pixels()
+        .iter()
+        .map(|&pixel| if pixel == Color32::BLACK { 0 } else { 255 })
+        .collect();
+    // Unit is capped at 8 px, so 6 modules occupy 48 px centered at 26;
+    // the two black modules land on 42..58.
+    assert!(pixels[..42].iter().all(|&p| p == 255));
+    assert!(pixels[42..58].iter().all(|&p| p == 0));
+    assert!(pixels[58..].iter().all(|&p| p == 255));
+    assert!(modules_row(&modules, 11).is_none());
+}
+
+#[test]
 #[ignore = "emits synthetic texture scanlines for tests/verify_barcodes.py"]
 fn emit_code_rows() {
     let pairs = (0..100).map(|i| format!("{i:02}"));

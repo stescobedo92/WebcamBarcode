@@ -1,8 +1,11 @@
 use super::layout::{Layout, rect};
 use crate::{
     camera::Problem,
+    frame::{DEFAULT_MARGIN_X, DEFAULT_MARGIN_Y},
+    i18n::Strings,
     number::{Invalid, MAX_DIGITS},
     ocr::Reading,
+    quality::QualityVerdict,
     workflow::{Source, Workflow},
 };
 use eframe::egui::*;
@@ -66,7 +69,14 @@ pub fn button(ui: &mut Ui, area: Rect, name: &str, enabled: bool, primary: bool)
     enabled && response.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
-pub fn header(p: &Painter, screen: Rect, l: &Layout, state: &Workflow) {
+pub fn header(
+    p: &Painter,
+    screen: Rect,
+    l: &Layout,
+    state: &Workflow,
+    strings: &Strings,
+    symbology_tag: &str,
+) {
     p.rect_filled(screen, 0., Color32::from_rgb(242, 246, 249));
     let y = (screen.top() + l.capture.top()) / 2.;
     let x = l.capture.left();
@@ -77,7 +87,7 @@ pub fn header(p: &Painter, screen: Rect, l: &Layout, state: &Workflow) {
     let brand = p.text(
         pos2(x + 57., y),
         Align2::LEFT_CENTER,
-        "WebcamBarcode",
+        strings.app_title,
         FontId::proportional(28.),
         INK,
     );
@@ -86,7 +96,7 @@ pub fn header(p: &Painter, screen: Rect, l: &Layout, state: &Workflow) {
         p,
         pos2(brand.right() + 36., y),
         Align2::LEFT_CENTER,
-        "From paper to barcode",
+        strings.tagline,
         16.,
         MUTED,
     );
@@ -110,14 +120,14 @@ pub fn header(p: &Painter, screen: Rect, l: &Layout, state: &Workflow) {
         p,
         badge.center() + vec2(10., 0.),
         Align2::CENTER_CENTER,
-        "Processed locally",
+        strings.processed_locally,
         15.,
         TEAL,
     );
     for (area, n, title) in [
-        (l.capture, 1, "Capture"),
-        (l.review, 2, "Review the number"),
-        (l.output, 3, "Barcode"),
+        (l.capture, 1, strings.capture_title),
+        (l.review, 2, strings.review_title),
+        (l.output, 3, strings.barcode_title),
     ] {
         p.rect(area, 16., WHITE, (1., LINE), StrokeKind::Inside);
         let center = area.left_top() + vec2(32., 29.);
@@ -133,19 +143,21 @@ pub fn header(p: &Painter, screen: Rect, l: &Layout, state: &Workflow) {
         );
     }
     let (status, bg, fg) = match &state.source {
-        Source::Idle => ("Standby".to_owned(), SOFT, MUTED),
-        Source::Error(_) => ("No signal".into(), CREAM, AMBER),
-        Source::Live(cam) if cam.count == 0 => ("Connecting".into(), SOFT, MUTED),
-        Source::Live(cam) if cam.count > 1 => {
-            (format!("Live  {}/{}", cam.index + 1, cam.count), MINT, TEAL)
-        }
-        Source::Live(_) => ("Live".into(), MINT, TEAL),
-        Source::Still { example: true } => ("Sample".into(), SOFT, MUTED),
-        Source::Still { example: false } => ("Captured".into(), MINT, TEAL),
+        Source::Idle => (strings.status_standby.to_owned(), SOFT, MUTED),
+        Source::Error(_) => (strings.status_no_signal.into(), CREAM, AMBER),
+        Source::Live(cam) if cam.count == 0 => (strings.status_connecting.into(), SOFT, MUTED),
+        Source::Live(cam) if cam.count > 1 => (
+            strings.live_with_camera_count(usize::from(cam.index) + 1, usize::from(cam.count)),
+            MINT,
+            TEAL,
+        ),
+        Source::Live(_) => (strings.status_live.into(), MINT, TEAL),
+        Source::Still { example: true } => (strings.status_sample.into(), SOFT, MUTED),
+        Source::Still { example: false } => (strings.status_captured.into(), MINT, TEAL),
     };
     for (area, name, bg, fg) in [
         (l.capture, status.as_str(), bg, fg),
-        (l.output, "CODE 128", SOFT, MUTED),
+        (l.output, symbology_tag, SOFT, MUTED),
     ] {
         let tag = rect(area.right() - 126., area.top() + 16., 108., 26.);
         p.rect_filled(tag, 13., bg);
@@ -164,38 +176,53 @@ fn corners(p: &Painter, area: Rect) {
     }
 }
 
-fn camera_notice(state: &Source) -> (&'static str, &'static str) {
-    match state {
-        Source::Live(_) => (
-            "Starting camera",
-            "Waiting for a frame. Allow camera access if prompted.",
-        ),
-        Source::Error(Problem::Missing) => ("No camera found", "Connect a webcam and click Retry."),
-        Source::Error(Problem::Denied) => (
-            "Camera access denied",
-            "Allow camera access in your system settings, then click Retry.",
-        ),
-        Source::Error(Problem::Format) => (
-            "Unsupported video format",
-            "Try a camera with a standard 720p or 480p video mode.",
-        ),
-        Source::Error(Problem::Disconnected) => (
-            "Camera disconnected",
-            "Reconnect the camera and click Retry.",
-        ),
-        Source::Error(Problem::Timeout) => (
-            "Camera timed out",
-            "Check the connection and camera permissions.",
-        ),
-        Source::Error(Problem::Unavailable) => (
-            "Could not open camera",
-            "Close other camera apps and check permissions.",
-        ),
-        _ => ("Camera off", "Open the camera or try the sample."),
+fn quality_text(verdict: QualityVerdict, strings: &Strings) -> &'static str {
+    match verdict {
+        QualityVerdict::Ready => strings.quality_ready,
+        QualityVerdict::TooDark => strings.quality_too_dark,
+        QualityVerdict::TooBrightOrGlare => strings.quality_too_bright_or_glare,
+        QualityVerdict::Blurry => strings.quality_blurry,
+        QualityVerdict::LowContrast => strings.quality_low_contrast,
     }
 }
 
-pub fn preview(p: &Painter, area: Rect, state: &Workflow, texture: Option<&TextureHandle>) {
+fn camera_notice(state: &Source, strings: &Strings) -> (&'static str, &'static str) {
+    match state {
+        Source::Live(_) => (
+            strings.camera_starting_title,
+            strings.camera_starting_detail,
+        ),
+        Source::Error(Problem::Missing) => {
+            (strings.camera_missing_title, strings.camera_missing_detail)
+        }
+        Source::Error(Problem::Denied) => {
+            (strings.camera_denied_title, strings.camera_denied_detail)
+        }
+        Source::Error(Problem::Format) => {
+            (strings.camera_format_title, strings.camera_format_detail)
+        }
+        Source::Error(Problem::Disconnected) => (
+            strings.camera_disconnected_title,
+            strings.camera_disconnected_detail,
+        ),
+        Source::Error(Problem::Timeout) => {
+            (strings.camera_timeout_title, strings.camera_timeout_detail)
+        }
+        Source::Error(Problem::Unavailable) => (
+            strings.camera_unavailable_title,
+            strings.camera_unavailable_detail,
+        ),
+        _ => (strings.camera_off_title, strings.camera_off_detail),
+    }
+}
+
+pub fn preview(
+    p: &Painter,
+    area: Rect,
+    state: &Workflow,
+    texture: Option<&TextureHandle>,
+    strings: &Strings,
+) {
     p.rect_filled(area, 11., Color32::from_rgb(18, 43, 56));
     if let (Some(frame), Some(texture)) = (&state.frame, texture) {
         let ratio = area.shrink(4.).size() / texture.resolution_vec2();
@@ -207,11 +234,32 @@ pub fn preview(p: &Painter, area: Rect, state: &Workflow, texture: Option<&Textu
             Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
             WHITE,
         );
-        let crop = frame.region();
+        // Adjustable-crop API at its defaults; identical to `region()`.
+        let crop = frame
+            .region_with(DEFAULT_MARGIN_X, DEFAULT_MARGIN_Y)
+            .unwrap_or_else(|| frame.region());
         corners(
             p,
             image.shrink2(size * vec2(crop.x as f32, crop.y as f32) / texture.resolution_vec2()),
         );
+        if state.active()
+            && let Some(quality) = &state.quality
+        {
+            let text = quality_text(quality.verdict, strings);
+            let galley = p.layout(
+                text.into(),
+                FontId::proportional(13.),
+                WHITE,
+                area.width() - 24.,
+            );
+            let origin = pos2(area.left() + 10., area.bottom() - galley.size().y - 10.);
+            p.rect_filled(
+                Rect::from_min_size(origin - vec2(6., 3.), galley.size() + vec2(12., 6.)),
+                6.,
+                Color32::from_rgb(18, 43, 56),
+            );
+            p.galley(origin, galley, WHITE);
+        }
         return;
     }
     corners(p, area.shrink(19.));
@@ -231,7 +279,7 @@ pub fn preview(p: &Painter, area: Rect, state: &Workflow, texture: Option<&Textu
         p.circle_stroke(icon, 7.5, (2., AQUA));
         p.line_segment([icon - vec2(7., 17.), icon + vec2(7., -17.)], (2., AQUA));
     }
-    let (title, detail) = camera_notice(&state.source);
+    let (title, detail) = camera_notice(&state.source, strings);
     label(p, center, Align2::CENTER_CENTER, title, 20., WHITE);
     let galley = p.layout(
         detail.into(),
@@ -246,70 +294,52 @@ pub fn preview(p: &Painter, area: Rect, state: &Workflow, texture: Option<&Textu
     );
 }
 
-fn guidance(state: &Workflow) -> (&'static str, bool) {
+fn guidance(
+    state: &Workflow,
+    strings: &Strings,
+    input_invalid: bool,
+    has_code: bool,
+) -> (String, bool) {
     if state.reading() {
-        return ("Reading digits on this device…", false);
+        return (strings.guidance_reading.to_owned(), false);
     }
-    if state.editor.code.is_some() {
-        return (
-            "Ready to scan. Editing the number removes this barcode.",
-            false,
-        );
+    if has_code || state.editor.code.is_some() {
+        return (strings.guidance_ready_to_scan.to_owned(), false);
     }
     match &state.editor.reading {
-        Some(Reading::Agreed(_)) => (
-            "Compare every digit with the image and correct any mistakes.",
-            false,
-        ),
-        Some(Reading::Uncertain(_)) => (
-            "Uncertain reading. Verify every digit before generating.",
-            true,
-        ),
-        Some(Reading::Empty) => (
-            "No digits found. Move closer, improve the lighting or type the number.",
-            true,
-        ),
-        Some(Reading::Ambiguous | Reading::Conflict(_, _)) => (
-            "Ambiguous reading. Frame one line of digits or type the number.",
-            true,
-        ),
-        Some(Reading::Unavailable) => (
-            "Local OCR unavailable. Type the number or try a clearer capture.",
-            true,
-        ),
-        Some(Reading::Failed) => (
-            "Could not read the image. Try again or type the number.",
-            true,
-        ),
-        None => match state.editor.validate() {
-            Err(Invalid::Characters) => (
-                "Use digits 0–9 only. Remove any signs, spaces or line breaks.",
-                true,
-            ),
-            Err(Invalid::TooLong) => (
-                "Too long. Replace the entire value with up to 48 digits.",
-                true,
-            ),
-            _ if state.active() => (
-                "Center one line of digits inside the guides and click Capture.",
-                false,
-            ),
-            Err(Invalid::Empty) => (
-                "Capture a printed number or type it here. Leading zeros are preserved.",
-                false,
-            ),
-            Ok(_) => ("Check the digits, then click Generate barcode.", false),
+        Some(Reading::Agreed(_)) => (strings.guidance_compare_digits.to_owned(), false),
+        Some(Reading::Uncertain(_)) => (strings.guidance_uncertain.to_owned(), true),
+        Some(Reading::Empty) => (strings.guidance_no_digits.to_owned(), true),
+        Some(Reading::Ambiguous | Reading::Conflict(_, _)) => {
+            (strings.guidance_ambiguous.to_owned(), true)
+        }
+        Some(Reading::Unavailable) => (strings.guidance_ocr_unavailable.to_owned(), true),
+        Some(Reading::Failed) => (strings.guidance_read_failed.to_owned(), true),
+        None if input_invalid => match state.editor.validate() {
+            Err(Invalid::TooLong) => (strings.too_long_message(MAX_DIGITS), true),
+            Err(Invalid::Characters) => (strings.guidance_digits_only.to_owned(), true),
+            _ => (strings.guidance_invalid_input.to_owned(), true),
         },
+        None if state.active() => (strings.guidance_center_digits.to_owned(), false),
+        None if state.editor.text.is_empty() => {
+            (strings.guidance_capture_or_type.to_owned(), false)
+        }
+        None => (strings.guidance_check_then_generate.to_owned(), false),
     }
 }
 
-pub fn review(p: &Painter, layout: &Layout, state: &Workflow, focus: bool) {
+pub fn review(
+    p: &Painter,
+    layout: &Layout,
+    state: &Workflow,
+    focus: bool,
+    strings: &Strings,
+    input_invalid: bool,
+    has_code: bool,
+) {
     let field = layout.field;
     let editor = &state.editor;
-    let invalid = matches!(
-        editor.validate(),
-        Err(Invalid::Characters | Invalid::TooLong)
-    );
+    let invalid = input_invalid;
     let accent = if invalid {
         AMBER
     } else if focus {
@@ -327,7 +357,7 @@ pub fn review(p: &Painter, layout: &Layout, state: &Workflow, focus: bool) {
         p,
         field.left_top() - vec2(0., 18.),
         Align2::LEFT_CENTER,
-        "Number",
+        strings.number_label,
         16.,
         INK,
     );
@@ -336,12 +366,12 @@ pub fn review(p: &Painter, layout: &Layout, state: &Workflow, focus: bool) {
         p,
         field.right_top() - vec2(0., 18.),
         Align2::RIGHT_CENTER,
-        format!("{count} / {MAX_DIGITS}"),
+        strings.digit_counter(count, MAX_DIGITS),
         15.,
         if invalid { AMBER } else { MUTED },
     );
     let area = layout.hint;
-    let (message, warn) = guidance(state);
+    let (message, warn) = guidance(state, strings, input_invalid, has_code);
     let (bg, fg) = if warn {
         (CREAM, AMBER)
     } else {
@@ -356,7 +386,7 @@ pub fn review(p: &Painter, layout: &Layout, state: &Workflow, focus: bool) {
             p,
             area.center() - vec2(0., 23.),
             Align2::CENTER_CENTER,
-            "Readings differ. Enter the number.",
+            strings.readings_differ,
             15.,
             fg,
         );
@@ -371,11 +401,11 @@ pub fn review(p: &Painter, layout: &Layout, state: &Workflow, focus: bool) {
                 fg,
             );
         }
-    } else if count > 16 && !invalid && editor.code.is_none() {
+    } else if count > 16 && !invalid && !has_code && editor.code.is_none() {
         let title = if warn {
-            "Uncertain reading. Verify all digits."
+            strings.uncertain_verify_all
         } else {
-            "Review all digits"
+            strings.review_all_digits
         };
         label(
             p,
@@ -398,7 +428,7 @@ pub fn review(p: &Painter, layout: &Layout, state: &Workflow, focus: bool) {
         }
     } else {
         let font = FontId::proportional(if area.height() < 95. { 14.5 } else { 16. });
-        let galley = p.layout(message.to_owned(), font, fg, area.width() - 56.);
+        let galley = p.layout(message, font, fg, area.width() - 56.);
         let origin = pos2(area.left() + 40., area.center().y - galley.size().y * 0.5);
         let icon = origin + vec2(-19., 10.);
         p.circle_stroke(icon, 8., (1.3, fg));
@@ -414,7 +444,7 @@ pub fn review(p: &Painter, layout: &Layout, state: &Workflow, focus: bool) {
     }
 }
 
-pub fn empty_code(p: &Painter, area: Rect) {
+pub fn empty_code(p: &Painter, area: Rect, strings: &Strings) {
     let pos = area.center();
     for (i, w) in [
         (-22., 3.),
@@ -435,7 +465,7 @@ pub fn empty_code(p: &Painter, area: Rect) {
         p,
         pos + vec2(0., 30.),
         Align2::CENTER_CENTER,
-        "Your barcode will appear here.",
+        strings.barcode_placeholder,
         17.,
         MUTED,
     );

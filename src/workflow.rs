@@ -1,9 +1,12 @@
 use crate::{
     barcode::Barcode,
     camera::{Camera, Problem},
+    continuous::{AutoAction, ContinuousController, Observation},
     frame::Frame,
+    metrics::{MetricEvent, SessionMetrics},
     number::{Digits, Invalid},
     ocr::{self, Reading},
+    quality::{self, FrameQuality, StabilityTracker},
 };
 use std::sync::Arc;
 
@@ -50,6 +53,12 @@ pub struct Workflow {
     pub source: Source,
     pub frame: Option<Arc<Frame>>,
     pub editor: Editor,
+    pub metrics: SessionMetrics,
+    /// Quality of the latest live frame, for on-screen capture guidance.
+    pub quality: Option<FrameQuality>,
+    /// Continuous-capture decisions; disabled unless the user enables it.
+    pub auto: ContinuousController,
+    stability: StabilityTracker,
     selected_camera: u8,
     recognition: Option<ocr::Job>,
 }
@@ -60,6 +69,12 @@ impl Default for Workflow {
             source: Source::Idle,
             frame: None,
             editor: Editor::default(),
+            metrics: SessionMetrics::new(),
+            quality: None,
+            auto: ContinuousController::default(),
+            // Uncalibrated starting point: about five live frames of a
+            // nearly unchanged downscaled scene count as stable.
+            stability: StabilityTracker::new(5, 8.0),
             selected_camera: 0,
             recognition: None,
         }
@@ -103,6 +118,17 @@ impl Workflow {
         self.open();
     }
 
+    /// Starting camera restored from persisted settings.
+    pub fn set_camera_index(&mut self, index: u8) {
+        self.selected_camera = index;
+    }
+
+    fn reset_tracking(&mut self) {
+        self.quality = None;
+        self.stability.reset();
+        self.auto.reset();
+    }
+
     pub fn open(&mut self) {
         self.stop();
         // A new session must never show a scannable result from the last sheet.
@@ -116,10 +142,12 @@ impl Workflow {
         self.source = Source::Idle;
         self.frame = None;
         self.recognition = None;
+        self.reset_tracking();
     }
 
     pub fn capture(&mut self) {
         if self.can_capture() {
+            self.auto.notify_captured();
             self.recognize(false);
         }
     }
@@ -129,8 +157,17 @@ impl Workflow {
         self.recognize(true);
     }
 
+    /// A still image supplied from a file: same OCR path as a capture,
+    /// without the sample labelling.
+    pub fn load_still(&mut self, frame: Frame) {
+        self.stop();
+        self.frame = Some(Arc::new(frame));
+        self.recognize(false);
+    }
+
     fn recognize(&mut self, example: bool) {
         if let Some(frame) = self.frame.clone() {
+            self.metrics.record(MetricEvent::Capture);
             // Drop the camera before starting OCR. A cancelled job never
             // gets another poll, so its result cannot replace a manual edit.
             self.source = Source::Still { example };
@@ -140,6 +177,9 @@ impl Workflow {
     }
 
     pub fn edit(&mut self, text: String) {
+        if text != self.editor.text {
+            self.metrics.record(MetricEvent::ManualEdit);
+        }
         self.recognition = None;
         self.editor.edit(text);
     }
@@ -148,32 +188,69 @@ impl Workflow {
         if let Some(job) = &mut self.recognition {
             if let Some(reading) = job.poll() {
                 self.recognition = None;
+                self.metrics.record_reading(&reading);
                 self.editor.finish(reading);
                 return Update::Text;
             }
             return Update::None;
         }
 
-        let problem = match &mut self.source {
+        enum Tick {
+            Frame(Frame),
+            Stale,
+            None,
+            Problem(Problem),
+        }
+        let tick = match &mut self.source {
             Source::Live(camera) => match camera.next_frame() {
                 Ok(Some(frame)) => {
-                    let first = self.frame.is_none();
                     self.selected_camera = camera.index;
-                    self.frame = Some(Arc::new(frame));
-                    return if first { Update::Status } else { Update::Video };
+                    Tick::Frame(frame)
                 }
-                Ok(None) if !camera.fresh() && self.frame.is_some() => {
-                    self.frame = None;
-                    return Update::Status;
-                }
-                Ok(None) => return Update::None,
-                Err(problem) => problem,
+                Ok(None) if !camera.fresh() && self.frame.is_some() => Tick::Stale,
+                Ok(None) => Tick::None,
+                Err(problem) => Tick::Problem(problem),
             },
             _ => return Update::None,
         };
-        self.frame = None;
-        self.source = Source::Error(problem);
-        Update::Status
+        match tick {
+            Tick::Frame(frame) => {
+                let first = self.frame.is_none();
+                let region = frame.region();
+                self.quality = quality::analyze(&frame.gray_region(), region.width, region.height);
+                let stable = self
+                    .stability
+                    .observe(frame.pixels(), frame.width(), frame.height());
+                self.frame = Some(Arc::new(frame));
+                let action = self.auto.observe(&Observation {
+                    fresh_frame: self.can_capture(),
+                    scene_stable: stable,
+                    verdict: self.quality.map(|quality| quality.verdict),
+                    ocr_busy: self.reading(),
+                    editor_has_unreviewed_code: self.editor.reading.is_some()
+                        || self.editor.code.is_some(),
+                });
+                if action == AutoAction::CaptureNow && self.can_capture() {
+                    // Continuous mode automates Capture only. Recognition
+                    // still lands in the editor for human review.
+                    self.recognize(false);
+                    return Update::Text;
+                }
+                if first { Update::Status } else { Update::Video }
+            }
+            Tick::Stale => {
+                self.frame = None;
+                self.reset_tracking();
+                Update::Status
+            }
+            Tick::None => Update::None,
+            Tick::Problem(problem) => {
+                self.frame = None;
+                self.reset_tracking();
+                self.source = Source::Error(problem);
+                Update::Status
+            }
+        }
     }
 }
 
@@ -235,6 +312,21 @@ mod tests {
         state.tick();
         assert!(!state.reading());
         assert_eq!(state.editor.text, "007");
+    }
+
+    #[test]
+    fn session_events_feed_metrics_without_touching_disk() {
+        let mut state = Workflow::default();
+        state.example(crate::sheet::sample("007").unwrap());
+        assert_eq!(state.metrics.get(MetricEvent::Capture), 1);
+        state.edit("007".into());
+        assert_eq!(state.metrics.get(MetricEvent::ManualEdit), 1);
+        // Re-entering the same text is not another edit event.
+        state.edit("007".into());
+        assert_eq!(state.metrics.get(MetricEvent::ManualEdit), 1);
+        state.load_still(Frame::new(64, 48, vec![255; 64 * 48]).unwrap());
+        assert_eq!(state.metrics.get(MetricEvent::Capture), 2);
+        assert!(matches!(state.source, Source::Still { example: false }));
     }
 
     #[test]
