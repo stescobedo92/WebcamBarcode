@@ -117,7 +117,7 @@ jobs:
 
   build-macos:
     name: macOS (Apple Silicon, Intel, Universal)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     env:
       TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
       MACOSX_DEPLOYMENT_TARGET: "12.0"
