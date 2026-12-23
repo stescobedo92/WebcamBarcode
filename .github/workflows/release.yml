@@ -1,0 +1,231 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.2.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  RUST_TOOLCHAIN: "1.100.1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --no-self-update --component clippy,rustfmt
+          cargo +$env:RUST_TOOLCHAIN fetch --locked
+
+      - name: Verify and build Windows x86_64 release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo +$env:RUST_TOOLCHAIN fmt --check
+          cargo +$env:RUST_TOOLCHAIN clippy --frozen --all-targets -- -D warnings
+          cargo +$env:RUST_TOOLCHAIN test --release --frozen
+          cargo +$env:RUST_TOOLCHAIN build --release --frozen
+
+      - name: Package Windows artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
+          Copy-Item 'target\release\webcam-barcode.exe' 'dist\webcam-barcode.exe'
+          Copy-Item 'target\release\webcam-barcode.exe' 'stage\webcam-barcode.exe'
+          Copy-Item 'README.md' 'stage\README.md'
+          Compress-Archive -Path 'stage\webcam-barcode.exe', 'stage\README.md' -DestinationPath "dist\WebcamBarcode-$($env:TAG)-windows-x86_64.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/*
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Install Linux native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            clang \
+            libclang-dev \
+            libv4l-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libx11-dev \
+            libgl-dev \
+            libegl-dev
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update --component clippy
+          cargo "+$RUST_TOOLCHAIN" fetch --locked
+
+      - name: Verify and build Linux x86_64 release
+        run: |
+          cargo "+$RUST_TOOLCHAIN" clippy --frozen --all-targets -- -D warnings
+          cargo "+$RUST_TOOLCHAIN" test --release --frozen
+          cargo "+$RUST_TOOLCHAIN" build --release --frozen
+
+      - name: Package Linux artifacts
+        run: |
+          mkdir -p dist stage
+          cp target/release/webcam-barcode stage/webcam-barcode
+          chmod +x stage/webcam-barcode
+          cp README.md stage/README.md
+          tar -C stage -czf "dist/WebcamBarcode-${TAG}-linux-x86_64.tar.gz" webcam-barcode README.md
+          cp target/release/webcam-barcode "dist/webcam-barcode-linux-x86_64"
+          chmod +x "dist/webcam-barcode-linux-x86_64"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/*
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS (Apple Silicon, Intel, Universal)
+    runs-on: macos-latest
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }} and macOS targets
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update --component clippy
+          rustup target add --toolchain "$RUST_TOOLCHAIN" aarch64-apple-darwin x86_64-apple-darwin
+          cargo "+$RUST_TOOLCHAIN" fetch --locked
+
+      - name: Verify and build macOS universal binaries
+        run: |
+          plutil -lint packaging/macos/Info.plist
+          cargo "+$RUST_TOOLCHAIN" clippy --frozen --all-targets -- -D warnings
+          cargo "+$RUST_TOOLCHAIN" test --release --frozen
+          cargo "+$RUST_TOOLCHAIN" build --release --frozen --target aarch64-apple-darwin
+          cargo "+$RUST_TOOLCHAIN" build --release --frozen --target x86_64-apple-darwin
+
+      - name: Package signed macOS .app bundles
+        run: |
+          mkdir -p dist target/universal
+          VERSION="${TAG#v}"
+
+          lipo -create \
+            target/aarch64-apple-darwin/release/webcam-barcode \
+            target/x86_64-apple-darwin/release/webcam-barcode \
+            -output target/universal/webcam-barcode
+
+          package_app() {
+            arch_name="$1"
+            bin_path="$2"
+            stage="$(mktemp -d)"
+            app="$stage/WebcamBarcode.app"
+            mkdir -p "$app/Contents/MacOS"
+            cp packaging/macos/Info.plist "$app/Contents/Info.plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$app/Contents/Info.plist"
+            plutil -lint "$app/Contents/Info.plist"
+            cp "$bin_path" "$app/Contents/MacOS/webcam-barcode"
+            chmod +x "$app/Contents/MacOS/webcam-barcode"
+            codesign --force --sign - "$app"
+            codesign --verify --strict "$app"
+            ditto -c -k --sequesterRsrc --keepParent "$app" "dist/WebcamBarcode-${TAG}-macos-${arch_name}.zip"
+            rm -rf "$stage"
+          }
+
+          package_app "arm64" "target/aarch64-apple-darwin/release/webcam-barcode"
+          package_app "x86_64" "target/x86_64-apple-darwin/release/webcam-barcode"
+          package_app "universal" "target/universal/webcam-barcode"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and publish release
+        run: |
+          cd release-assets
+          chmod +x webcam-barcode-linux-x86_64
+          LC_ALL=C sha256sum WebcamBarcode-* webcam-barcode* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cd ..
+
+          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
+          else
+            cat > release-notes.md <<EOF
+          ## WebcamBarcode ${TAG}
+
+          ### Downloads
+
+          - **Windows (x86_64)**: \`WebcamBarcode-${TAG}-windows-x86_64.zip\` or standalone \`webcam-barcode.exe\`
+          - **Linux (x86_64)**: \`WebcamBarcode-${TAG}-linux-x86_64.tar.gz\` or standalone \`webcam-barcode-linux-x86_64\`
+          - **macOS 12+ (Universal — Apple Silicon & Intel)**: \`WebcamBarcode-${TAG}-macos-universal.zip\` (\`WebcamBarcode.app\`, ad-hoc signed)
+          - **macOS 12+ (Apple Silicon arm64)**: \`WebcamBarcode-${TAG}-macos-arm64.zip\` (\`WebcamBarcode.app\`, ad-hoc signed)
+          - **macOS 12+ (Intel x86_64)**: \`WebcamBarcode-${TAG}-macos-x86_64.zip\` (\`WebcamBarcode.app\`, ad-hoc signed)
+
+          ### SHA-256 Checksums (\`SHA256SUMS.txt\`)
+
+          \`\`\`text
+          $(cat release-assets/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+            gh release create "$TAG" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "WebcamBarcode ${TAG}" \
+              --notes-file release-notes.md \
+              --generate-notes
+          fi
