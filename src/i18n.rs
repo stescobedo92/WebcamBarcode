@@ -161,6 +161,7 @@ pub struct Strings {
     pub notice_continuous_off: &'static str,
     pub notice_typing_scheduled: &'static str,
     pub notice_dispatched: &'static str,
+    pub guidance_clipped: &'static str,
 }
 
 impl Strings {
@@ -404,6 +405,7 @@ const EN: Strings = Strings {
     notice_continuous_off: "Continuous capture off.",
     notice_typing_scheduled: "Switch to the target app now; typing starts in 3 seconds.",
     notice_dispatched: "Value sent to the configured destination.",
+    guidance_clipped: "Digits are cut off at the guide edge. Move the paper back so the whole number fits inside the green corners.",
 };
 
 const ES: Strings = Strings {
@@ -481,6 +483,7 @@ const ES: Strings = Strings {
     notice_continuous_off: "Captura continua desactivada.",
     notice_typing_scheduled: "Cambia ahora a la aplicación destino; el tipeo comienza en 3 segundos.",
     notice_dispatched: "Valor enviado al destino configurado.",
+    guidance_clipped: "Hay dígitos cortados en el borde de la guía. Aleja el papel para que todo el número quede dentro de las esquinas verdes.",
 };
 
 #[cfg(test)]
@@ -568,6 +571,7 @@ mod tests {
             ("notice_continuous_off", s.notice_continuous_off),
             ("notice_typing_scheduled", s.notice_typing_scheduled),
             ("notice_dispatched", s.notice_dispatched),
+            ("guidance_clipped", s.guidance_clipped),
         ]
     }
 
@@ -577,7 +581,7 @@ mod tests {
             let s = strings(lang);
             assert_eq!(s.lang, lang);
             let fields = all_fields(&s);
-            assert_eq!(fields.len(), 73, "keep all_fields exhaustive");
+            assert_eq!(fields.len(), 74, "keep all_fields exhaustive");
             for (name, value) in fields {
                 assert!(!value.trim().is_empty(), "{lang:?} field {name} is empty");
             }

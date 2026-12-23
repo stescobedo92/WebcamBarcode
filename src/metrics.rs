@@ -148,7 +148,7 @@ impl MetricEvent {
             Reading::Agreed(_) => Self::OcrAgreed,
             Reading::Uncertain(_) => Self::OcrUncertain,
             Reading::Conflict(_, _) => Self::OcrConflict,
-            Reading::Ambiguous => Self::OcrAmbiguous,
+            Reading::Ambiguous | Reading::Clipped => Self::OcrAmbiguous,
             Reading::Empty => Self::OcrEmpty,
             Reading::Unavailable => Self::OcrUnavailable,
             Reading::Failed => Self::OcrFailed,

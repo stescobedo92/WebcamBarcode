@@ -315,6 +315,7 @@ fn guidance(
         }
         Some(Reading::Unavailable) => (strings.guidance_ocr_unavailable.to_owned(), true),
         Some(Reading::Failed) => (strings.guidance_read_failed.to_owned(), true),
+        Some(Reading::Clipped) => (strings.guidance_clipped.to_owned(), true),
         None if input_invalid => match state.editor.validate() {
             Err(Invalid::TooLong) => (strings.too_long_message(MAX_DIGITS), true),
             Err(Invalid::Characters) => (strings.guidance_digits_only.to_owned(), true),
