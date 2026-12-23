@@ -173,7 +173,28 @@ pub fn stroke_binarize(gray: &[u8], width: u32, height: u32) -> Vec<u8> {
 
     let r = (h / 9).clamp(10, 36);
 
-    // Integral image for local box mean to exclude dark non-paper regions.
+    // Paper brightness reference (75th percentile) for adaptive interior floors
+    // so fingers, sleeves, or desk edges near the paper border are rejected
+    // without losing strokes in dim lighting.
+    let mut luma_hist = [0u32; 256];
+    for &p in gray {
+        luma_hist[p as usize] += 1;
+    }
+    let rank75 = (n as u64 - 1) * 75 / 100;
+    let mut luma_cum = 0u64;
+    let mut p75 = 160u8;
+    for (value, &freq) in luma_hist.iter().enumerate() {
+        luma_cum += u64::from(freq);
+        if luma_cum > rank75 {
+            p75 = value as u8;
+            break;
+        }
+    }
+    let box_floor = (u64::from(p75) * 56 / 100).clamp(65, 100);
+    let half_floor = (u64::from(p75) * 50 / 100).clamp(58, 86);
+
+    // Integral image for local box and directional half-window means to exclude
+    // dark non-paper regions and border clutter such as fingers holding the page.
     let mut integral = vec![0u64; (w + 1) * (h + 1)];
     for y in 0..h {
         let mut row_sum = 0u64;
@@ -183,6 +204,13 @@ pub fn stroke_binarize(gray: &[u8], width: u32, height: u32) -> Vec<u8> {
             integral[(y + 1) * (w + 1) + x + 1] = integral[y * (w + 1) + x + 1] + row_sum;
         }
     }
+    let rect_mean = |ry0: usize, ry1: usize, rx0: usize, rx1: usize| -> u64 {
+        let sum = integral[ry1 * (w + 1) + rx1] + integral[ry0 * (w + 1) + rx0]
+            - integral[ry0 * (w + 1) + rx1]
+            - integral[ry1 * (w + 1) + rx0];
+        let count = ((ry1 - ry0) * (rx1 - rx0)) as u64;
+        sum / count
+    };
 
     // Horizontal directional maxima: max_l in [x-r..x), max_r in (x..x+r].
     let mut bg_h = vec![0u8; n];
@@ -236,11 +264,12 @@ pub fn stroke_binarize(gray: &[u8], width: u32, height: u32) -> Vec<u8> {
 
             let y0 = y.saturating_sub(r);
             let y1 = (y + r + 1).min(h);
-            let sum = integral[y1 * (w + 1) + x1] + integral[y0 * (w + 1) + x0]
-                - integral[y0 * (w + 1) + x1]
-                - integral[y1 * (w + 1) + x0];
-            let count = ((y1 - y0) * (x1 - x0)) as u64;
-            let box_mean = sum / count;
+            let box_mean = rect_mean(y0, y1, x0, x1);
+            let l_mean = rect_mean(y0, y1, x0, (x + 1).max(x0 + 1));
+            let r_mean = rect_mean(y0, y1, x, x1.max(x + 1).min(w));
+            let u_mean = rect_mean(y0, (y + 1).max(y0 + 1), x0, x1);
+            let d_mean = rect_mean(y, y1.max(y + 1).min(h), x0, x1);
+            let min_half_mean = l_mean.min(r_mean).min(u_mean).min(d_mean);
 
             let max4 = gray[y * w + xl4]
                 .max(gray[y * w + xr4])
@@ -248,7 +277,7 @@ pub fn stroke_binarize(gray: &[u8], width: u32, height: u32) -> Vec<u8> {
                 .max(col_buf[(y + 4).min(h - 1)]);
             let step_halo = max4 >= 236 && max4.saturating_sub(local_bg) >= 50 && box_mean < 220;
 
-            if box_mean >= 95 && !step_halo {
+            if box_mean >= box_floor && min_half_mean >= half_floor && !step_halo {
                 eligible[idx] = true;
                 let diff = local_bg.saturating_sub(pixel);
                 if diff > 4 {
@@ -415,23 +444,21 @@ fn extract_dominant_line_components(
     let mut best_members: Vec<usize> = Vec::new();
     let mut best_score = 0usize;
     for seed_idx in tall_indices {
-        let (_, st, _, sb) = comps[seed_idx].box2d;
+        let (sl, st, sr, sb) = comps[seed_idx].box2d;
         let sh = sb - st;
+        let cx_seed_2 = sl + sr;
         let cy_seed_2 = st + sb;
         let mut members = Vec::new();
         let mut mt = height;
         let mut mb = 0usize;
         let mut score = 0usize;
         for (i, c) in comps.iter().enumerate() {
-            let (_, ct, _, cb) = c.box2d;
+            let (cl, ct, cr, cb) = c.box2d;
             let cbh = cb - ct;
-            if cbh * 100 > sh * 165 || ct + sh * 45 / 100 < st || cb > sb + sh * 55 / 100 {
-                continue;
-            }
-            let v_overlap = sb.min(cb).saturating_sub(st.max(ct));
-            let min_h = sh.min(cbh);
-            let cy_diff_2 = (ct + cb).abs_diff(cy_seed_2);
-            if v_overlap * 5 >= min_h || cy_diff_2 * 100 <= sh * 120 {
+            if cbh * 100 <= sh * 175
+                && (ct + cb).abs_diff(cy_seed_2) * 100
+                    <= sh * 140 + (cl + cr).abs_diff(cx_seed_2) * 18
+            {
                 members.push(i);
                 mt = mt.min(ct);
                 mb = mb.max(cb);
@@ -530,8 +557,61 @@ fn component_from_pts(pts: Vec<(u16, u16)>) -> Option<Component> {
     })
 }
 
+fn glyph_from_component(group: &Component) -> Glyph {
+    let (left, top, right, bottom) = group.box2d;
+    let bw = (right - left).max(1);
+    let bh = (bottom - top).max(1);
+    let mut bits = [0u32; ROWS];
+    for &(px, py) in &group.pts {
+        let row = ((usize::from(py) - top) * ROWS / bh).min(ROWS - 1);
+        let col = ((usize::from(px) - left) * COLS / bw).min(COLS - 1);
+        bits[row] |= 1 << (COLS - 1 - col);
+    }
+    Glyph {
+        bits,
+        aspect: bw as f32 / bh as f32,
+    }
+}
+
+fn best_digit_score(glyph: &Glyph) -> (usize, f32, f32) {
+    let mut scores = [f32::INFINITY; 10];
+    for (score, variants) in scores.iter_mut().zip(hand_templates()) {
+        for reference in variants {
+            *score = score.min(chamfer_score(glyph, reference));
+        }
+    }
+    let mut digit = 0usize;
+    let mut best = f32::INFINITY;
+    for (i, &score) in scores.iter().enumerate() {
+        if score < best {
+            best = score;
+            digit = i;
+        }
+    }
+    let second = scores
+        .iter()
+        .enumerate()
+        .filter(|(other, _)| *other != digit)
+        .map(|(_, &score)| score)
+        .fold(f32::INFINITY, f32::min);
+    (digit, best, second)
+}
+
+fn classify_handwritten_glyphs(shapes: &[Glyph]) -> Option<Digits> {
+    let mut text = String::with_capacity(shapes.len());
+    for glyph in shapes {
+        let (digit, best, second) = best_digit_score(glyph);
+        if best > 0.28 || second - best < 0.012 {
+            return None;
+        }
+        text.push(char::from(b'0' + digit as u8));
+    }
+    Digits::parse(&text).ok()
+}
+
 /// 2D connected-component digit segmentation with fragment attachment,
-/// balanced touching-digit splitting, and per-component mask rasterization.
+/// recognition-guided touching-digit splitting, and per-component mask
+/// rasterization.
 fn segment_components(
     binary: &[u8],
     width: usize,
@@ -546,11 +626,28 @@ fn segment_components(
         return None;
     }
 
+    // Use the median tall-component height instead of the union line height so
+    // tilted sheets do not inflate fragment/core thresholds.
+    let min_tall = (height / 18).max(14);
+    let mut tall_hs: Vec<usize> = line
+        .iter()
+        .filter_map(|c| {
+            let bh = c.box2d.3 - c.box2d.1;
+            (bh >= min_tall && c.pts.len() >= 40).then_some(bh)
+        })
+        .collect();
+    let med_h = if tall_hs.is_empty() {
+        line_h
+    } else {
+        tall_hs.sort_unstable();
+        tall_hs[tall_hs.len() / 2]
+    };
+
     let mut cores = Vec::new();
     let mut frags = Vec::new();
     for comp in line {
         let bh = comp.box2d.3 - comp.box2d.1;
-        if bh * 100 >= line_h * 52 {
+        if bh * 100 >= med_h * 55 {
             cores.push(comp);
         } else {
             frags.push(comp);
@@ -588,7 +685,8 @@ fn segment_components(
         }
     }
 
-    // Attach small stroke fragments (serifs, bars, broken curves) to the horizontally nearest core.
+    // Attach small stroke fragments (serifs, bars, broken curves) only when
+    // tightly adjacent to their nearest core in both x and y.
     for frag in frags {
         let fb = frag.box2d;
         let (best_idx, best_dx) = merged
@@ -603,7 +701,9 @@ fn segment_components(
                 (i, dx)
             })
             .min_by_key(|&(_, dx)| dx)?;
-        if best_dx <= line_h * 28 / 100 {
+        let gb = merged[best_idx].box2d;
+        let core_h = gb.3 - gb.1;
+        if best_dx <= core_h * 15 / 100 && fb.1 <= gb.3 + core_h / 5 && fb.3 + core_h / 4 >= gb.1 {
             let g = &mut merged[best_idx];
             g.box2d = (
                 g.box2d.0.min(fb.0),
@@ -615,7 +715,9 @@ fn segment_components(
         }
     }
 
-    // Split wide groups holding touching digits at a balanced full-height column valley.
+    // Split wide groups holding touching digits at a balanced full-height
+    // column valley, committing moderate-aspect splits only when both halves
+    // score better than the unsplit glyph (so wide single digits like `5` stay whole).
     let mut idx = 0;
     while idx < merged.len() && merged.len() < MAX_DIGITS {
         let (left, top, right, bottom) = merged[idx].box2d;
@@ -692,8 +794,15 @@ fn segment_components(
             && let (Some(left_comp), Some(right_comp)) =
                 (component_from_pts(l_pts), component_from_pts(r_pts))
         {
-            merged[idx] = left_comp;
-            merged.insert(idx + 1, right_comp);
+            let (_, unsplit_best, _) = best_digit_score(&glyph_from_component(&merged[idx]));
+            let (_, left_best, _) = best_digit_score(&glyph_from_component(&left_comp));
+            let (_, right_best, _) = best_digit_score(&glyph_from_component(&right_comp));
+            if bw as f32 > bh as f32 * 1.45 || left_best.max(right_best) < unsplit_best {
+                merged[idx] = left_comp;
+                merged.insert(idx + 1, right_comp);
+            } else {
+                idx += 1;
+            }
         } else {
             idx += 1;
         }
@@ -706,22 +815,7 @@ fn segment_components(
 
     // Rasterize each digit from ONLY its own member pixels so overhanging bars
     // from adjacent digits never contaminate neighboring glyphs.
-    let mut glyphs = Vec::with_capacity(merged.len());
-    for group in merged {
-        let (left, top, right, bottom) = group.box2d;
-        let bw = (right - left).max(1);
-        let bh = (bottom - top).max(1);
-        let mut bits = [0u32; ROWS];
-        for (px, py) in group.pts {
-            let row = ((usize::from(py) - top) * ROWS / bh).min(ROWS - 1);
-            let col = ((usize::from(px) - left) * COLS / bw).min(COLS - 1);
-            bits[row] |= 1 << (COLS - 1 - col);
-        }
-        glyphs.push(Glyph {
-            bits,
-            aspect: bw as f32 / bh as f32,
-        });
-    }
+    let glyphs = merged.iter().map(glyph_from_component).collect();
     Some(glyphs)
 }
 
@@ -989,6 +1083,19 @@ fn chamfer_score(a: &Glyph, b: &Glyph) -> f32 {
     (ab + ba) / 2.0 + 0.12 * (a.aspect - b.aspect).abs()
 }
 
+/// Best-effort reader for separated handwritten digits from an already
+/// binarized (`0` = ink, `255` = background) image. Passing `full_frame = true`
+/// keeps outer-border noise filtering active without re-cropping.
+pub fn recognize_handwritten_binary(
+    binary: &[u8],
+    width: usize,
+    height: usize,
+    full_frame: bool,
+) -> Option<Digits> {
+    let shapes = segment_components(binary, width, height, full_frame)?;
+    classify_handwritten_glyphs(&shapes)
+}
+
 /// Best-effort reader for separated handwritten digits on a single-line crop
 /// (grayscale or binary `0/255`). Suggestions must always be surfaced as
 /// uncertain so a human verifies every digit against the image.
@@ -1014,31 +1121,7 @@ pub fn recognize_handwritten(pixels: &[u8], width: u32) -> Option<Digits> {
     } else {
         (stroke_binarize(pixels, width, h as u32), w, h)
     };
-    let shapes = segment_components(&binary, bin_w, bin_h, false)?;
-    let mut text = String::with_capacity(shapes.len());
-    for glyph in &shapes {
-        let mut scores = [f32::INFINITY; 10];
-        for (score, variants) in scores.iter_mut().zip(hand_templates()) {
-            for reference in variants {
-                *score = score.min(chamfer_score(glyph, reference));
-            }
-        }
-        let (digit, &best) = scores
-            .iter()
-            .enumerate()
-            .min_by(|a, b| a.1.total_cmp(b.1))?;
-        let second = scores
-            .iter()
-            .enumerate()
-            .filter(|(other, _)| *other != digit)
-            .map(|(_, &score)| score)
-            .fold(f32::INFINITY, f32::min);
-        if best > 0.28 || second - best < 0.012 {
-            return None;
-        }
-        text.push(char::from(b'0' + digit as u8));
-    }
-    Digits::parse(&text).ok()
+    recognize_handwritten_binary(&binary, bin_w, bin_h, false)
 }
 
 pub fn recognize(pixels: &[u8], width: u32) -> Option<Digits> {
@@ -1236,6 +1319,57 @@ mod tests {
         }
         // The thin pen stroke inside the paper must survive.
         assert_eq!(binary[70 * w + 159], 0, "faint pen stroke must be ink");
+    }
+
+    #[test]
+    fn tilted_line_with_right_edge_distractor_and_wide_five() {
+        // Place "123456" on an ~8 degree upward slope with a wide handwritten
+        // `5` (aspect > 1.2) and a detached blob right of `6` (simulating
+        // fingers holding the paper edge).
+        let (src, src_w) = drawn("123456");
+        let src_w = src_w as usize;
+        let src_h = src.len() / src_w;
+        let (w, h) = (src_w + 120, src_h + 100);
+        let mut page = vec![255u8; w * h];
+        for (index, _) in "123456".bytes().enumerate() {
+            let x0 = 14 + index * 64;
+            let x1 = (x0 + 60).min(src_w);
+            let y_shift = 70 - index * 11;
+            let widen_five = index == 4;
+            for y in 0..src_h {
+                for x in x0..x1 {
+                    if src[y * src_w + x] == 0 {
+                        let rel_x = x - x0;
+                        let dx = if widen_five {
+                            x0 + rel_x * 135 / 100
+                        } else if index > 4 {
+                            x + 18
+                        } else {
+                            x
+                        };
+                        let dy = y + y_shift;
+                        if dx < w && dy < h {
+                            page[dy * w + dx] = 0;
+                            if widen_five && dx + 1 < w {
+                                page[dy * w + dx + 1] = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Add a detached dark fragment 26 px past digit `6` at `6`'s vertical level.
+        let blob_x0 = 14 + 5 * 64 + 18 + 68;
+        for y in 52..82 {
+            for x in blob_x0..(blob_x0 + 18) {
+                if x < w && y < h {
+                    page[y * w + x] = 0;
+                }
+            }
+        }
+        let digits = recognize_handwritten_binary(&page, w, h, false)
+            .expect("tilted 123456 with wide 5 and right distractor must be read");
+        assert_eq!(digits.as_str(), "123456");
     }
 
     #[test]

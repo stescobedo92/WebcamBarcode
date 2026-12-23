@@ -425,6 +425,19 @@ fn combine_fallback(current: &Reading, candidates: [Option<Digits>; 3]) -> Optio
     }
 }
 
+/// True when the dominant digit line touches the crop boundary (rather than an
+/// unrelated smudge or finger in the corner), falling back to raw border ink
+/// when no line can be isolated.
+fn line_touches_edge(stroke_binary: &[u8], width: usize, height: usize) -> bool {
+    if let Some((lx, ly, lw, lh)) =
+        glyph::locate_dominant_line_box(stroke_binary, width, height, false)
+    {
+        lx <= 1 || ly <= 1 || lx + lw + 2 >= width || ly + lh + 2 >= height
+    } else {
+        touches_edge(stroke_binary, width, height)
+    }
+}
+
 fn recognize_region(
     gray: Vec<u8>,
     region_width: u32,
@@ -460,10 +473,10 @@ fn recognize_region(
         return result;
     }
 
-    // Check clipping on stroke ink (not raw local-mean edges, which fire on
-    // paper borders). If digits reach the guided crop edge, report Clipped so
+    // Check clipping on the dominant digit line (not raw local-mean edges or
+    // corner smudges). If digits reach the guided crop edge, report Clipped so
     // `recognize` can attempt full-frame line rescue before giving up.
-    if !skip_clipped_check && touches_edge(&stroke_binary, width, height) {
+    if !skip_clipped_check && line_touches_edge(&stroke_binary, width, height) {
         return Reading::Clipped;
     }
 
@@ -538,26 +551,31 @@ fn recognize(frame: &Frame, cancelled: &AtomicBool) -> Reading {
 
     // Guided crop found nothing usable. A number written larger than
     // the guides, or placed above/below them, may still be intact in the
-    // full frame: locate its dominant horizontal line and run the pipeline
-    // on that crop.
+    // full frame: binarize once on the full frame (keeping outer-border noise
+    // filtering active) and try direct full-frame readers before falling back
+    // to a re-cropped printed-sheet pass.
     let (frame_w, frame_h) = (frame.width() as usize, frame.height() as usize);
-    let tight = if frame_h < 360 && frame_w <= 2048 {
+    let (full_strokes, bin_w, bin_h, scale) = if frame_h < 360 && frame_w <= 2048 {
         let (up, up_w, up_h) =
             glyph::upscale_gray_2x(frame.pixels(), frame.width(), frame.height());
         let up_strokes = glyph::stroke_binarize(&up, up_w, up_h);
-        locate_tight_line(&up_strokes, up_w as usize, up_h as usize).map(|(lx, ly, lw, lh)| {
-            let x = lx / 2;
-            let y = ly / 2;
-            let r = (lx + lw).div_ceil(2).min(frame_w);
-            let b = (ly + lh).div_ceil(2).min(frame_h);
-            (x, y, r.saturating_sub(x), b.saturating_sub(y))
-        })
+        (up_strokes, up_w as usize, up_h as usize, 2usize)
     } else {
         let full_strokes = glyph::stroke_binarize(frame.pixels(), frame.width(), frame.height());
-        locate_tight_line(&full_strokes, frame_w, frame_h)
+        (full_strokes, frame_w, frame_h, 1usize)
     };
-    let Some((lx, ly, lw, lh)) = tight else {
+    let Some((raw_lx, raw_ly, raw_lw, raw_lh)) = locate_tight_line(&full_strokes, bin_w, bin_h)
+    else {
         return result;
+    };
+    let (lx, ly, lw, lh) = if scale == 2 {
+        let x = raw_lx / 2;
+        let y = raw_ly / 2;
+        let r = (raw_lx + raw_lw).div_ceil(2).min(frame_w);
+        let b = (raw_ly + raw_lh).div_ceil(2).min(frame_h);
+        (x, y, r.saturating_sub(x), b.saturating_sub(y))
+    } else {
+        (raw_lx, raw_ly, raw_lw, raw_lh)
     };
     // Compare the tight ink box against the guide: if all ink was already
     // inside the guide (e.g. genuinely clipped at the guide with blank borders),
@@ -569,6 +587,18 @@ fn recognize(frame: &Frame, cancelled: &AtomicBool) -> Reading {
     if inside_guide {
         return result;
     }
+
+    let full_handwritten = glyph::recognize_handwritten_binary(&full_strokes, bin_w, bin_h, true);
+    let full_tess =
+        if started.elapsed() < Duration::from_secs(4) && !cancelled.load(Ordering::Acquire) {
+            tesseract_cleaned_line(&full_strokes, bin_w, bin_h, true, started, cancelled)
+        } else {
+            None
+        };
+    if let Some(rescued) = combine_fallback(&Reading::Empty, [full_tess, full_handwritten, None]) {
+        return rescued;
+    }
+
     let (x, y, w, h) = expand_line_box(lx, ly, lw, lh, frame_w, frame_h);
     let mut crop = Vec::with_capacity(w * h);
     for row in y..y + h {
